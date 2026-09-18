@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do 智能总结
 // @namespace    http://tampermonkey.net/
-// @version      5.3
+// @version      5.4
 // @description  Linux.do 帖子总结
 // @author       半杯无糖、WolfHolo、Andy
 // @match        https://linux.do/*
@@ -1193,6 +1193,7 @@
             box-shadow: var(--shadow-sm);
             border: 1px solid var(--border-light);
         }
+        .settings-group:has(.custom-select.open) { overflow: visible; }
         .settings-group-title {
             font-size: 11px;
             color: var(--primary);
@@ -1247,6 +1248,64 @@
         .setting-item-row .setting-desc {
             margin-bottom: 0;
         }
+
+        .custom-select { position: relative; }
+        .custom-select-native { display: none; }
+        .custom-select-trigger {
+            display: flex;
+            width: 100%;
+            align-items: center;
+            justify-content: space-between;
+            padding: 14px 18px;
+            border: 2px solid var(--border-light);
+            border-radius: var(--radius-md);
+            background: var(--bg-input);
+            color: var(--text-main);
+            cursor: pointer;
+            font: inherit;
+            text-align: left;
+            transition: all var(--transition-fast);
+        }
+        .custom-select-trigger:hover { border-color: var(--primary-light); background: var(--bg-card); }
+        .custom-select.open .custom-select-trigger {
+            border-color: var(--primary);
+            box-shadow: 0 0 0 4px rgba(201, 100, 66, 0.12);
+            background: var(--bg-card);
+        }
+        .custom-select-arrow { color: var(--primary); font-size: 16px; transition: transform var(--transition-fast); }
+        .custom-select.open .custom-select-arrow { transform: rotate(180deg); }
+        .custom-select-options {
+            position: absolute;
+            z-index: 20;
+            top: calc(100% + 7px);
+            left: 0;
+            width: 100%;
+            padding: 6px;
+            border: 1px solid var(--border-medium);
+            border-radius: var(--radius-md);
+            background: var(--bg-card);
+            box-shadow: var(--shadow-lg);
+        }
+        .custom-select-option {
+            display: flex;
+            width: 100%;
+            align-items: center;
+            justify-content: space-between;
+            min-height: 38px;
+            padding: 9px 11px;
+            border: 0;
+            border-radius: var(--radius-sm);
+            background: transparent;
+            color: var(--text-sec);
+            cursor: pointer;
+            font: inherit;
+            font-size: 13px;
+            text-align: left;
+            transition: background var(--transition-fast), color var(--transition-fast);
+        }
+        .custom-select-option:hover, .custom-select-option:focus-visible { outline: none; background: var(--bg-hover); color: var(--primary-dark); }
+        .custom-select-option.selected { background: var(--bg-active); color: var(--primary-dark); font-weight: 600; }
+        .custom-select-option.selected::after { content: '✓'; color: var(--primary); font-weight: 700; }
 
         .toggle-switch {
             position: relative;
@@ -1774,69 +1833,162 @@
     return text;
 },
 
+        protocolConfig(protocol) {
+            return {
+                responses: { path: '/responses', placeholder: 'https://api.openai.com/v1', name: 'Responses' },
+                chat_completions: { path: '/chat/completions', placeholder: 'https://api.openai.com/v1', name: 'Chat Completions' },
+                anthropic_messages: { path: '/messages', placeholder: 'https://api.anthropic.com/v1', name: 'Claude Messages' }
+            }[protocol] || { path: '/chat/completions', placeholder: 'https://api.openai.com/v1', name: 'Chat Completions' };
+        },
+
+        apiUrl(baseUrl, protocol) {
+            const config = this.protocolConfig(protocol);
+            let url = (baseUrl || config.placeholder).trim().replace(/\/+$/, '');
+            url = url.replace(/\/(chat\/completions|responses|messages)$/, '');
+            const version = url.match(/\/([^/?#]+)(?:[?#].*)?$/)?.[1].toLowerCase();
+            if (version !== 'v1' && !version?.startsWith('v1beta')) url += '/v1';
+            return `${url}${config.path}`;
+        },
+
+        buildRequest(messages, protocol, model, useStream, reasoningEffort) {
+            const system = messages.filter(message => message.role === 'system').map(message => message.content).join('\n\n');
+            const conversation = messages.filter(message => message.role !== 'system');
+
+            if (protocol === 'responses') {
+                return {
+                    model,
+                    instructions: system || undefined,
+                    input: conversation.map(message => ({
+                        role: message.role === 'assistant' ? 'assistant' : 'user',
+                        content: [{ type: message.role === 'assistant' ? 'output_text' : 'input_text', text: message.content }]
+                    })),
+                    reasoning: { effort: reasoningEffort },
+                    stream: useStream
+                };
+            }
+
+            if (protocol === 'anthropic_messages') {
+                return {
+                    model,
+                    max_tokens: 4096,
+                    system: system || undefined,
+                    messages: conversation.map(message => ({
+                        role: message.role === 'assistant' ? 'assistant' : 'user',
+                        content: message.content
+                    })),
+                    stream: useStream
+                };
+            }
+
+            return { model, messages, reasoning_effort: reasoningEffort, stream: useStream };
+        },
+
+        extractResponsesText(data) {
+            if (typeof data.output_text === 'string') return data.output_text;
+            return (data.output || []).flatMap(item => item.type === 'message' ? (item.content || []) : [])
+                .filter(part => part.type === 'output_text' && typeof part.text === 'string')
+                .map(part => part.text).join('');
+        },
+
         async streamChat(messages, onChunk, onDone, onError) {
             const key = GM_getValue('apiKey', '');
-            const url = GM_getValue('apiUrl', 'https://api.openai.com/v1/chat/completions');
+            const protocol = GM_getValue('apiProtocol', 'chat_completions');
+            const url = this.apiUrl(GM_getValue('apiUrl', 'https://api.openai.com/v1/chat/completions'), protocol);
             const model = GM_getValue('model', 'deepseek-chat');
             const useStream = GM_getValue('useStream', true);
+            const reasoningEffort = GM_getValue('reasoningEffort', 'high');
 
             if (!key) return onError("未配置 API Key，请先在设置中配置");
 
             try {
                 const resp = await fetch(url, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-                    body: JSON.stringify({ model, messages, stream: useStream })
+                    headers: protocol === 'anthropic_messages'
+                        ? { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' }
+                        : { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
+                    body: JSON.stringify(this.buildRequest(messages, protocol, model, useStream, reasoningEffort))
                 });
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                if (!resp.ok) {
+                    const error = await resp.text();
+                    throw new Error(`HTTP ${resp.status}${error ? `: ${error.slice(0, 300)}` : ''}`);
+                }
 
                 if (useStream) {
                     const reader = resp.body.getReader();
                     const decoder = new TextDecoder();
-                    let reasoningBuffer = '';
+                    let buffer = '';
                     let contentStarted = false;
                     let thinkTagSent = false;
+
+                    const emitReasoning = (text) => {
+                        if (typeof text !== 'string' || !text) return;
+                        if (!thinkTagSent) {
+                            onChunk('<think>');
+                            thinkTagSent = true;
+                        }
+                        onChunk(text);
+                    };
+                    const emitContent = (text) => {
+                        if (typeof text !== 'string' || !text) return;
+                        if (thinkTagSent && !contentStarted) {
+                            onChunk('</think>');
+                            contentStarted = true;
+                        }
+                        onChunk(text);
+                    };
+                    const handleEvent = (json) => {
+                        if (protocol === 'anthropic_messages') {
+                            emitReasoning(json.delta?.thinking);
+                            emitContent(json.delta?.text);
+                            return;
+                        }
+                        if (protocol === 'responses') {
+                            if (String(json.type || '').includes('reasoning')) emitReasoning(json.delta);
+                            if (json.type === 'response.output_text.delta') emitContent(json.delta);
+                            return;
+                        }
+                        const delta = json.choices?.[0]?.delta;
+                        emitReasoning(delta?.reasoning_content);
+                        emitContent(delta?.content);
+                    };
 
                     while (true) {
                         const { done, value } = await reader.read();
                         if (done) break;
-                        const lines = decoder.decode(value, { stream: true }).split('\n');
-                        for (const line of lines) {
-                            if (line.startsWith('data: ') && line !== 'data: [DONE]') {
-                                try {
-                                    const json = JSON.parse(line.slice(6));
-                                    const delta = json.choices?.[0]?.delta;
-                                    if (delta?.reasoning_content) {
-                                        if (!thinkTagSent) {
-                                            onChunk('<think>');
-                                            thinkTagSent = true;
-                                        }
-                                        onChunk(delta.reasoning_content);
-                                        reasoningBuffer += delta.reasoning_content;
-                                    }
-                                    if (delta?.content) {
-                                        if (thinkTagSent && !contentStarted) {
-                                            onChunk('</think>');
-                                            contentStarted = true;
-                                        }
-                                        onChunk(delta.content);
-                                    }
-                                } catch(e){}
-                            }
+                        buffer += decoder.decode(value, { stream: true });
+                        const events = buffer.split(/\r?\n\r?\n/);
+                        buffer = events.pop();
+                        for (const event of events) {
+                            const data = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
+                                .map(line => line.slice(5).trimStart()).join('\n');
+                            if (!data || data === '[DONE]') continue;
+                            try { handleEvent(JSON.parse(data)); } catch (e) {}
                         }
+                    }
+                    const finalData = buffer.split(/\r?\n/).filter(line => line.startsWith('data:'))
+                        .map(line => line.slice(5).trimStart()).join('\n');
+                    if (finalData && finalData !== '[DONE]') {
+                        try { handleEvent(JSON.parse(finalData)); } catch (e) {}
                     }
                     if (thinkTagSent && !contentStarted) {
                         onChunk('</think>');
                     }
                 } else {
                     const data = await resp.json();
-                    const message = data.choices?.[0]?.message;
                     let fullContent = '';
-                    if (message?.reasoning_content) {
-                        fullContent += `<think>${message.reasoning_content}</think>`;
-                    }
-                    if (message?.content) {
-                        fullContent += message.content;
+                    if (protocol === 'anthropic_messages') {
+                        const thinking = (data.content || []).filter(item => item.type === 'thinking').map(item => item.thinking).join('');
+                        const content = (data.content || []).filter(item => item.type === 'text').map(item => item.text).join('');
+                        if (thinking) fullContent += `<think>${thinking}</think>`;
+                        fullContent += content;
+                    } else if (protocol === 'responses') {
+                        fullContent = this.extractResponsesText(data);
+                    } else {
+                        const message = data.choices?.[0]?.message;
+                        if (message?.reasoning_content) fullContent += `<think>${message.reasoning_content}</think>`;
+                        fullContent += Array.isArray(message?.content)
+                            ? message.content.map(item => item.text || '').join('')
+                            : message?.content || '';
                     }
 
                     if (fullContent) onChunk(fullContent);
@@ -1875,12 +2027,70 @@
             style.textContent = STYLES;
             this.shadow.appendChild(style);
             this.render();
+            this.initCustomSelects();
             this.restoreState();
             this.bindEvents();
             this.bindKeyboardShortcuts();
         }
 
         Q(s) { return this.shadow.querySelector(s); }
+
+        initCustomSelects() {
+            this.shadow.querySelectorAll('.custom-select-native').forEach(select => {
+                const wrapper = select.closest('.custom-select');
+                const trigger = document.createElement('button');
+                const options = document.createElement('div');
+                trigger.type = 'button';
+                trigger.className = 'custom-select-trigger';
+                trigger.setAttribute('aria-haspopup', 'listbox');
+                trigger.setAttribute('aria-expanded', 'false');
+                options.className = 'custom-select-options';
+                options.setAttribute('role', 'listbox');
+                options.hidden = true;
+                wrapper.append(trigger, options);
+
+                const refresh = () => {
+                    const selected = select.selectedOptions[0];
+                    trigger.replaceChildren(document.createTextNode(selected.text), Object.assign(document.createElement('span'), { className: 'custom-select-arrow', textContent: '⌄' }));
+                    options.replaceChildren(...Array.from(select.options, option => {
+                        const item = document.createElement('button');
+                        item.type = 'button';
+                        item.className = `custom-select-option${option.selected ? ' selected' : ''}`;
+                        item.textContent = option.text;
+                        item.setAttribute('role', 'option');
+                        item.setAttribute('aria-selected', String(option.selected));
+                        item.onclick = () => {
+                            select.value = option.value;
+                            select.dispatchEvent(new Event('change', { bubbles: true }));
+                            this.closeCustomSelects();
+                        };
+                        return item;
+                    }));
+                };
+
+                trigger.onclick = () => {
+                    const willOpen = !wrapper.classList.contains('open');
+                    this.closeCustomSelects();
+                    wrapper.classList.toggle('open', willOpen);
+                    options.hidden = !willOpen;
+                    trigger.setAttribute('aria-expanded', String(willOpen));
+                };
+                select.addEventListener('change', refresh);
+                refresh();
+            });
+        }
+
+        refreshCustomSelects() {
+            this.shadow.querySelectorAll('.custom-select-native').forEach(select => select.dispatchEvent(new Event('change')));
+        }
+
+        closeCustomSelects() {
+            this.shadow.querySelectorAll('.custom-select.open').forEach(wrapper => {
+                wrapper.classList.remove('open');
+                wrapper.querySelector('.custom-select-options').hidden = true;
+                wrapper.querySelector('.custom-select-trigger').setAttribute('aria-expanded', 'false');
+            });
+        }
 
         render() {
             const arrowLeft = `<svg viewBox="0 0 24 24"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>`;
@@ -2012,8 +2222,20 @@
                             <div class="settings-group">
                                 <div class="settings-group-title">API 配置</div>
                                 <div class="setting-item">
-                                    <label class="setting-label">API 地址</label>
-                                    <input type="text" id="cfg-url" placeholder="https://api.openai.com/v1/chat/completions">
+                                    <label class="setting-label">协议</label>
+                                    <div class="setting-desc">选择接口协议；切换后会自动使用对应的接口路径。</div>
+                                    <div class="custom-select">
+                                        <select id="cfg-protocol" class="custom-select-native">
+                                            <option value="responses">Responses</option>
+                                            <option value="chat_completions">Chat Completions</option>
+                                            <option value="anthropic_messages">Claude Messages</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div class="setting-item">
+                                    <label class="setting-label">API 基础地址</label>
+                                    <div class="setting-desc" id="cfg-url-help">也可填写完整接口地址，脚本会按所选协议处理。</div>
+                                    <input type="text" id="cfg-url" placeholder="https://api.openai.com/v1">
                                 </div>
                                 <div class="setting-item">
                                     <label class="setting-label">API Key</label>
@@ -2022,6 +2244,20 @@
                                 <div class="setting-item">
                                     <label class="setting-label">模型名称</label>
                                     <input type="text" id="cfg-model" placeholder="deepseek-chat">
+                                </div>
+                                <div class="setting-item">
+                                    <label class="setting-label">推理程度</label>
+                                    <div class="setting-desc" id="cfg-reasoning-help">控制模型的推理强度；仅发送给支持该字段的 Responses 或 Chat Completions 服务。</div>
+                                    <div class="custom-select">
+                                        <select id="cfg-reasoning-effort" class="custom-select-native">
+                                            <option value="none">无</option>
+                                            <option value="low">低</option>
+                                            <option value="medium">中</option>
+                                            <option value="high">高</option>
+                                            <option value="xhigh">很高</option>
+                                            <option value="max">最高</option>
+                                        </select>
+                                    </div>
                                 </div>
                             </div>
 
@@ -2092,6 +2328,10 @@
             this.Q('#cfg-url').value = GM_getValue('apiUrl', 'https://api.deepseek.com/v1/chat/completions');
             this.Q('#cfg-key').value = GM_getValue('apiKey', '');
             this.Q('#cfg-model').value = GM_getValue('model', 'deepseek-chat');
+            this.Q('#cfg-protocol').value = GM_getValue('apiProtocol', 'chat_completions');
+            this.Q('#cfg-reasoning-effort').value = GM_getValue('reasoningEffort', 'high');
+            this.refreshCustomSelects();
+            this.updateProtocolConfigHelp();
             this.Q('#cfg-prompt-sum').value = GM_getValue('prompt_sum', '请总结以下论坛帖子内容。使用 Markdown 格式，条理清晰，重点突出主要观点、争议点和结论。适当使用标题、列表和引用来组织内容。');
             this.Q('#cfg-prompt-chat').value = GM_getValue('prompt_chat', '你是一个帖子阅读助手。基于上文中的帖子内容，回答用户的问题。回答要准确、简洁，必要时引用原文。');
             const recentFloors = GM_getValue('recentFloors', 50);
@@ -2126,6 +2366,16 @@
             this.updateButtonPosition();
         }
 
+        updateProtocolConfigHelp() {
+            const protocol = this.Q('#cfg-protocol').value;
+            const config = Core.protocolConfig(protocol);
+            this.Q('#cfg-url').placeholder = config.placeholder;
+            this.Q('#cfg-url-help').textContent = `使用 ${config.name} 的 ${config.path} 路径；也可填写完整接口地址。`;
+            this.Q('#cfg-reasoning-help').textContent = protocol === 'anthropic_messages'
+                ? 'Claude Messages 使用其原生思考配置，不发送 OpenAI 的 reasoning_effort 字段。'
+                : '控制模型的推理强度；服务端不支持时可改为“无”。';
+        }
+
         updateButtonPosition(useTransition = true) {
             const btn = this.Q('#toggle-btn');
 
@@ -2155,6 +2405,7 @@
             const btn = this.Q('#toggle-btn');
 
             this.shadow.addEventListener('click', (e) => {
+                if (!e.target.closest('.custom-select')) this.closeCustomSelects();
                 const toggle = e.target.closest('[data-thinking-toggle]');
                 if (toggle) {
                     const block = toggle.closest('[data-thinking-block]');
@@ -2162,6 +2413,12 @@
                         block.classList.toggle('expanded');
                     }
                 }
+            });
+            this.shadow.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') this.closeCustomSelects();
+            });
+            document.addEventListener('click', (e) => {
+                if (!e.composedPath().includes(this.host)) this.closeCustomSelects();
             });
 
             let isDrag = false, hasMoved = false, startX, startY, startRect;
@@ -2285,6 +2542,7 @@
             });
 
             this.Q('#btn-clear-chat').onclick = () => this.clearChat();
+            this.Q('#cfg-protocol').onchange = () => this.updateProtocolConfigHelp();
 
             this.Q('#btn-scroll-top').onclick = () => this.scrollToTop();
             this.Q('#btn-scroll-bottom').onclick = () => this.forceScrollToBottom();
@@ -2308,9 +2566,11 @@
             });
 
             this.Q('#btn-save').onclick = () => {
+                GM_setValue('apiProtocol', this.Q('#cfg-protocol').value);
                 GM_setValue('apiUrl', this.Q('#cfg-url').value.trim());
                 GM_setValue('apiKey', this.Q('#cfg-key').value.trim());
                 GM_setValue('model', this.Q('#cfg-model').value.trim());
+                GM_setValue('reasoningEffort', this.Q('#cfg-reasoning-effort').value);
                 GM_setValue('prompt_sum', this.Q('#cfg-prompt-sum').value);
                 GM_setValue('prompt_chat', this.Q('#cfg-prompt-chat').value);
                 const recentFloors = parseInt(this.Q('#cfg-recent-floors').value) || 50;
