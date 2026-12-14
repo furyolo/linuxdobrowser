@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do 智能总结
 // @namespace    http://tampermonkey.net/
-// @version      5.4
+// @version      5.11
 // @description  Linux.do 帖子总结
 // @author       半杯无糖、WolfHolo、Andy
 // @match        https://linux.do/*
@@ -1276,6 +1276,9 @@
         .custom-select.open .custom-select-arrow { transform: rotate(180deg); }
         .custom-select-options {
             position: absolute;
+            max-height: min(280px, var(--menu-space, 280px));
+            overflow-y: auto;
+            overscroll-behavior: contain;
             z-index: 20;
             top: calc(100% + 7px);
             left: 0;
@@ -1285,6 +1288,24 @@
             border-radius: var(--radius-md);
             background: var(--bg-card);
             box-shadow: var(--shadow-lg);
+        }
+        #cfg-model { padding-right: 44px; cursor: text; }
+        #cfg-model + .custom-select-arrow {
+            position: absolute;
+            right: 20px;
+            top: 50%;
+            margin-top: -0.5em;
+            line-height: 1;
+            pointer-events: none;
+        }
+        .custom-select-options.open-up {
+            top: auto;
+            bottom: calc(100% + 7px);
+        }
+        #cfg-model-options {
+            overflow-wrap: anywhere;
+            font-size: 13px;
+            color: var(--text-sec);
         }
         .custom-select-option {
             display: flex;
@@ -1306,6 +1327,7 @@
         .custom-select-option:hover, .custom-select-option:focus-visible { outline: none; background: var(--bg-hover); color: var(--primary-dark); }
         .custom-select-option.selected { background: var(--bg-active); color: var(--primary-dark); font-weight: 600; }
         .custom-select-option.selected::after { content: '✓'; color: var(--primary); font-weight: 700; }
+        #cfg-model-options .custom-select-option { gap: 12px; white-space: normal; }
 
         .toggle-switch {
             position: relative;
@@ -1841,13 +1863,13 @@
             }[protocol] || { path: '/chat/completions', placeholder: 'https://api.openai.com/v1', name: 'Chat Completions' };
         },
 
-        apiUrl(baseUrl, protocol) {
+        apiUrl(baseUrl, protocol, path = this.protocolConfig(protocol).path) {
             const config = this.protocolConfig(protocol);
             let url = (baseUrl || config.placeholder).trim().replace(/\/+$/, '');
             url = url.replace(/\/(chat\/completions|responses|messages)$/, '');
             const version = url.match(/\/([^/?#]+)(?:[?#].*)?$/)?.[1].toLowerCase();
             if (version !== 'v1' && !version?.startsWith('v1beta')) url += '/v1';
-            return `${url}${config.path}`;
+            return `${url}${path}`;
         },
 
         buildRequest(messages, protocol, model, useStream, reasoningEffort) {
@@ -2074,6 +2096,7 @@
                     wrapper.classList.toggle('open', willOpen);
                     options.hidden = !willOpen;
                     trigger.setAttribute('aria-expanded', String(willOpen));
+                    if (willOpen) this.fitSelectMenu(wrapper, options);
                 };
                 select.addEventListener('change', refresh);
                 refresh();
@@ -2084,11 +2107,148 @@
             this.shadow.querySelectorAll('.custom-select-native').forEach(select => select.dispatchEvent(new Event('change')));
         }
 
+        fitSelectMenu(wrapper, menu) {
+            const area = wrapper.closest('.content-area');
+            const update = () => {
+                const bounds = area.getBoundingClientRect();
+                const anchor = wrapper.getBoundingClientRect();
+                const top = Math.max(0, bounds.top);
+                const bottom = Math.min(window.innerHeight, bounds.bottom);
+                if (anchor.bottom <= top || anchor.top >= bottom) {
+                    this.closeCustomSelects();
+                    return;
+                }
+                // 扣除菜单间距 7px 和面板边缘留白 8px。
+                const above = anchor.top - top - 15;
+                const below = bottom - anchor.bottom - 15;
+                // 模型列表异步加载，预留展开高度，避免加载完成时突然换方向。
+                const needed = menu.id === 'cfg-model-options' ? 280 : Math.min(280, menu.scrollHeight + 2);
+                const up = below < needed && above > below;
+                menu.classList.toggle('open-up', up);
+                menu.style.setProperty('--menu-space', Math.max(0, Math.floor(up ? above : below)) + 'px');
+            };
+            const observer = new ResizeObserver(update);
+            observer.observe(area);
+            observer.observe(wrapper);
+            area.addEventListener('scroll', update);
+            window.addEventListener('resize', update);
+            this.stopMenuTracking = () => {
+                observer.disconnect();
+                area.removeEventListener('scroll', update);
+                window.removeEventListener('resize', update);
+                menu.classList.remove('open-up');
+                menu.style.removeProperty('--menu-space');
+            };
+            update();
+        }
+
+        initModelPicker() {
+            const input = this.Q('#cfg-model');
+            const wrapper = input.closest('.custom-select');
+            const menu = this.Q('#cfg-model-options');
+            let models = [];
+            let filter = '';
+
+            const render = () => {
+                const matches = models.filter(({ name, label }) =>
+                    label.toLowerCase().includes(filter) || name.toLowerCase().includes(filter));
+                menu.replaceChildren(...matches.map(({ id, label }) => {
+                    const item = document.createElement('button');
+                    item.type = 'button';
+                    item.className = 'custom-select-option';
+                    item.classList.toggle('selected', id === (input.dataset.modelId || input.value.trim()));
+                    item.textContent = label;
+                    item.onclick = () => {
+                        input.dataset.modelId = id;
+                        input.value = label;
+                        this.closeCustomSelects();
+                        input.focus();
+                    };
+                    return item;
+                }));
+                menu.scrollTop = 0;
+                if (!matches.length) menu.textContent = '没有匹配的模型，可手动输入';
+            };
+
+            const open = async () => {
+                this.closeCustomSelects();
+                wrapper.classList.add('open');
+                input.setAttribute('aria-expanded', 'true');
+                menu.hidden = false;
+                menu.textContent = '正在获取模型…';
+                this.fitSelectMenu(wrapper, menu);
+                models = [];
+                filter = '';
+                const protocol = this.Q('#cfg-protocol').value;
+                const url = Core.apiUrl(this.Q('#cfg-url').value.trim(), protocol, '/models');
+                const key = this.Q('#cfg-key').value.trim();
+                const headers = protocol === 'anthropic_messages'
+                    ? { 'anthropic-version': '2023-06-01', ...(key && { 'x-api-key': key }) }
+                    : key ? { Authorization: `Bearer ${key}` } : {};
+                const request = this.modelRequest = new AbortController();
+                const timeout = setTimeout(() => request.abort(), 15000);
+                try {
+                    const response = await fetch(url, { headers, signal: request.signal, redirect: 'error' });
+                    if (this.modelRequest !== request) return;
+                    if (!response.ok) {
+                        menu.textContent = `获取失败（HTTP ${response.status}），可手动输入或点击重试`;
+                        return;
+                    }
+                    const body = await response.json();
+                    if (this.modelRequest !== request) return;
+                    const list = Array.isArray(body) ? body : body.data ?? body.models;
+                    if (!Array.isArray(list)) throw new Error('Invalid model list');
+                    const byId = new Map();
+                    const clean = value => typeof value === 'string' ? value.trim() : '';
+                    for (const entry of list) {
+                        const id = clean(entry) || clean(entry?.id) || clean(entry?.name);
+                        if (!id) continue;
+                        const name = clean(entry?.display_name) || clean(entry?.displayName)
+                            || clean(entry?.name);
+                        const label = clean(entry?.magpie_label) || name || id;
+                        if (!byId.has(id) || label !== id) byId.set(id, { id, name: name || label, label });
+                    }
+                    // Map 按 ID 首次出现的顺序去重，保留网关返回的顺序。
+                    models = [...byId.values()];
+                    const current = byId.get(input.dataset.modelId || input.value.trim());
+                    if (current && !filter) {
+                        input.dataset.modelId = current.id;
+                        input.value = current.label;
+                    }
+                    if (models.length) render();
+                    else menu.textContent = '接口未返回模型，可手动输入';
+                } catch {
+                    if (this.modelRequest === request) menu.textContent = '获取失败，请检查地址或跨域设置，也可手动输入';
+                } finally {
+                    clearTimeout(timeout);
+                }
+            };
+            input.onclick = open;
+            input.oninput = () => {
+                delete input.dataset.modelId;
+                filter = input.value.trim().toLowerCase();
+                if (!menu.hidden && models.length) render();
+            };
+            input.onkeydown = event => {
+                if (event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                if (menu.hidden) open();
+                else menu.querySelector('button')?.focus();
+            };
+            wrapper.onfocusout = event => {
+                if (event.relatedTarget && !wrapper.contains(event.relatedTarget)) this.closeCustomSelects();
+            };
+        }
+
         closeCustomSelects() {
+            this.stopMenuTracking?.();
+            this.stopMenuTracking = null;
+            this.modelRequest?.abort();
+            this.modelRequest = null;
             this.shadow.querySelectorAll('.custom-select.open').forEach(wrapper => {
                 wrapper.classList.remove('open');
                 wrapper.querySelector('.custom-select-options').hidden = true;
-                wrapper.querySelector('.custom-select-trigger').setAttribute('aria-expanded', 'false');
+                wrapper.querySelector('[aria-expanded]').setAttribute('aria-expanded', 'false');
             });
         }
 
@@ -2242,8 +2402,13 @@
                                     <input type="password" id="cfg-key" placeholder="sk-...">
                                 </div>
                                 <div class="setting-item">
-                                    <label class="setting-label">模型名称</label>
-                                    <input type="text" id="cfg-model" placeholder="deepseek-chat">
+                                    <label class="setting-label" for="cfg-model">模型名称</label>
+                                    <div class="setting-desc">点击获取最新模型，可按名称或分组搜索，也可手动填写。</div>
+                                    <div class="custom-select">
+                                        <input type="text" id="cfg-model" class="custom-select-trigger" placeholder="deepseek-chat" autocomplete="off" aria-controls="cfg-model-options" aria-expanded="false">
+                                        <span class="custom-select-arrow" aria-hidden="true">⌄</span>
+                                        <div id="cfg-model-options" class="custom-select-options" hidden></div>
+                                    </div>
                                 </div>
                                 <div class="setting-item">
                                     <label class="setting-label">推理程度</label>
@@ -2327,7 +2492,11 @@
 
             this.Q('#cfg-url').value = GM_getValue('apiUrl', 'https://api.deepseek.com/v1/chat/completions');
             this.Q('#cfg-key').value = GM_getValue('apiKey', '');
-            this.Q('#cfg-model').value = GM_getValue('model', 'deepseek-chat');
+            const modelInput = this.Q('#cfg-model');
+            const modelId = GM_getValue('model', 'deepseek-chat');
+            const savedModel = GM_getValue('modelDisplay', null);
+            modelInput.dataset.modelId = modelId;
+            modelInput.value = savedModel?.id === modelId ? savedModel.label : modelId;
             this.Q('#cfg-protocol').value = GM_getValue('apiProtocol', 'chat_completions');
             this.Q('#cfg-reasoning-effort').value = GM_getValue('reasoningEffort', 'high');
             this.refreshCustomSelects();
@@ -2543,6 +2712,7 @@
 
             this.Q('#btn-clear-chat').onclick = () => this.clearChat();
             this.Q('#cfg-protocol').onchange = () => this.updateProtocolConfigHelp();
+            this.initModelPicker();
 
             this.Q('#btn-scroll-top').onclick = () => this.scrollToTop();
             this.Q('#btn-scroll-bottom').onclick = () => this.forceScrollToBottom();
@@ -2569,7 +2739,11 @@
                 GM_setValue('apiProtocol', this.Q('#cfg-protocol').value);
                 GM_setValue('apiUrl', this.Q('#cfg-url').value.trim());
                 GM_setValue('apiKey', this.Q('#cfg-key').value.trim());
-                GM_setValue('model', this.Q('#cfg-model').value.trim());
+                const modelInput = this.Q('#cfg-model');
+                const label = modelInput.value.trim();
+                const id = modelInput.dataset.modelId || label;
+                GM_setValue('model', id);
+                GM_setValue('modelDisplay', { id, label });
                 GM_setValue('reasoningEffort', this.Q('#cfg-reasoning-effort').value);
                 GM_setValue('prompt_sum', this.Q('#cfg-prompt-sum').value);
                 GM_setValue('prompt_chat', this.Q('#cfg-prompt-chat').value);
